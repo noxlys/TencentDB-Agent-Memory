@@ -17,7 +17,7 @@ const teamId = 'team-1';
 const ctx = { instanceId: 'instance-1' } as MetaCallContext;
 
 function clientDeps(client: Partial<KnowledgeClientPort>): PanelDeps {
-  return { knowledgeClientFactory: () => client } as PanelDeps;
+  return { knowledgeClientFactory: () => client, logger: { warn: vi.fn() } } as unknown as PanelDeps;
 }
 
 function codeGraphs(count: number): CodeGraphDetail[] {
@@ -92,5 +92,36 @@ describe('team knowledge asset pagination', () => {
 
     expect(result).toHaveLength(100);
     expect(codeGraphList).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops if Knowledge repeats a page even when it reports a much higher total', async () => {
+    const graphs = codeGraphs(100);
+    const codeGraphList = list(graphs).mockResolvedValue({ items: graphs, total: 1_000_000 });
+    const deps = clientDeps({ codeGraphList });
+
+    const result = await mergeWithKsOnlyItems(deps, ctx, teamId, [], ASSET_TYPE_CODE_GRAPH);
+
+    expect(result).toHaveLength(100);
+    expect(codeGraphList).toHaveBeenCalledTimes(2);
+    expect(deps.logger.warn).toHaveBeenCalledWith(
+      'Knowledge asset list page returned no new IDs',
+      expect.objectContaining({ offset: 100 }),
+    );
+  });
+
+  it('keeps successful pages if a later Knowledge request fails', async () => {
+    const graphs = codeGraphs(101);
+    const codeGraphList = list(graphs)
+      .mockResolvedValueOnce({ items: graphs.slice(0, 100), total: graphs.length })
+      .mockRejectedValueOnce(new Error('request failed'));
+    const deps = clientDeps({ codeGraphList });
+
+    const result = await mergeWithKsOnlyItems(deps, ctx, teamId, [], ASSET_TYPE_CODE_GRAPH);
+
+    expect(result.map((item) => item.knowledge_id)).toEqual(graphs.slice(0, 100).map((graph) => graph.code_graph_id));
+    expect(deps.logger.warn).toHaveBeenCalledWith(
+      'Knowledge asset list page failed',
+      expect.objectContaining({ offset: 100 }),
+    );
   });
 });

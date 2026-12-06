@@ -548,18 +548,42 @@ export async function joinKnowledgeAssetsWithKs(
 
 async function fetchAllKnowledgeListItems<T>(
   fetchPage: (options: { limit: number; offset: number }) => Promise<{ items: T[]; total: number }>,
+  getId: (item: T) => string,
+  logWarning: (message: string, offset: number) => void,
 ): Promise<T[]> {
   const limit = 100;
-  const all: T[] = [];
+  const maxPages = 1000;
+  const itemsById = new Map<string, T>();
+  let offset = 0;
   let total = Infinity;
-  while (all.length < total) {
-    const page = await fetchPage({ limit, offset: all.length });
+  for (let pageIndex = 0; pageIndex < maxPages && offset < total; pageIndex++) {
+    let page;
+    try {
+      page = await fetchPage({ limit, offset });
+    } catch {
+      logWarning('Knowledge asset list page failed', offset);
+      break;
+    }
     if (page.items.length === 0) break;
-    all.push(...page.items);
+
+    const previousSize = itemsById.size;
+    for (const item of page.items) {
+      const id = getId(item);
+      if (!itemsById.has(id)) itemsById.set(id, item);
+    }
+    if (itemsById.size === previousSize) {
+      logWarning('Knowledge asset list page returned no new IDs', offset);
+      break;
+    }
+
+    offset += page.items.length;
     // Bound the scan by the initial count, and stop earlier if the list shrinks.
-    total = Math.min(total, page.total);
+    if (Number.isSafeInteger(page.total) && page.total >= 0) total = Math.min(total, page.total);
+    if (pageIndex + 1 === maxPages && offset < total) {
+      logWarning('Knowledge asset list reached the page limit', offset);
+    }
   }
-  return all;
+  return [...itemsById.values()];
 }
 
 /** 从 KS 侧查列表，构造 meta 未注册的 KnowledgeAssetListItem。 */
@@ -567,10 +591,15 @@ async function fetchKsOnlyItems(
   kc: ReturnType<PanelDeps['knowledgeClientFactory']>,
   teamId: string,
   assetType: typeof ASSET_TYPE_WIKI | typeof ASSET_TYPE_CODE_GRAPH,
+  logWarning: (message: string, offset: number) => void,
 ): Promise<KnowledgeAssetListItem[]> {
   try {
     if (assetType === ASSET_TYPE_WIKI) {
-      const items = await fetchAllKnowledgeListItems((options) => kc.wikiList(teamId, options));
+      const items = await fetchAllKnowledgeListItems(
+        (options) => kc.wikiList(teamId, options),
+        (wiki) => wiki.wiki_id,
+        logWarning,
+      );
       return items.map((ks) => ({
         knowledge_id: ks.wiki_id,
         asset_type: ASSET_TYPE_WIKI,
@@ -593,7 +622,11 @@ async function fetchKsOnlyItems(
         updated_at: ks.updated_at,
       }));
     }
-    const items = await fetchAllKnowledgeListItems((options) => kc.codeGraphList(teamId, options));
+    const items = await fetchAllKnowledgeListItems(
+      (options) => kc.codeGraphList(teamId, options),
+      (graph) => graph.code_graph_id,
+      logWarning,
+    );
     return items.map((ks) => ({
       knowledge_id: ks.code_graph_id,
       asset_type: ASSET_TYPE_CODE_GRAPH,
@@ -636,7 +669,9 @@ export async function mergeWithKsOnlyItems(
   assetType: typeof ASSET_TYPE_WIKI | typeof ASSET_TYPE_CODE_GRAPH,
 ): Promise<KnowledgeAssetListItem[]> {
   const kc = deps.knowledgeClientFactory(ctx.instanceId);
-  const ksItems = await fetchKsOnlyItems(kc, teamId, assetType);
+  const ksItems = await fetchKsOnlyItems(kc, teamId, assetType, (message, offset) =>
+    deps.logger.warn(message, { team_id: teamId, asset_type: assetType, offset }),
+  );
   if (ksItems.length === 0) return joined;
 
   const knownIds = new Set(joined.map((j) => j.knowledge_id));
